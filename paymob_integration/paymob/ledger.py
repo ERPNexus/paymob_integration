@@ -37,6 +37,9 @@ def post_payment(attempt, transaction):
 	if existing:
 		_audit_duplicate(attempt, transaction, existing)
 		return None
+	if _owes_less(payment_request, transaction):
+		_audit_duplicate(attempt, transaction, None, payment_request)
+		return None
 
 	credentials = settings.get_credential_set(
 		attempt.country, attempt.currency, attempt.mode, settings.attempt_company(attempt)
@@ -85,12 +88,32 @@ def post_payment(attempt, transaction):
 	return payment_entry.name
 
 
-def _audit_duplicate(attempt, transaction, existing_payment_entry):
+def _owes_less(payment_request, transaction):
+	"""The invoice was settled (or partly) by money nobody linked to this request, or the order is
+	fully invoiced: ERPNext would refuse the entry on every retry. An amount in another currency than
+	Paymob's is left to the posted-amount check in `post_payment`.
+	"""
+	doc = frappe.get_doc(payment_request.reference_doctype, payment_request.reference_name, for_update=True)
+	if payment_request.reference_doctype == "Sales Order":
+		# The limit of ERPNext's own get_payment_entry
+		allowance = flt(frappe.db.get_single_value("Accounts Settings", "over_billing_allowance"))
+		if flt(doc.per_billed, 2) >= 100 + allowance:
+			return True
+		owed = flt(doc.rounded_total or doc.grand_total) - flt(doc.advance_paid)
+	else:
+		owed = flt(doc.outstanding_amount)
+	if (doc.party_account_currency or doc.currency) != transaction.currency:
+		return False
+	return amounts.to_minor_units(owed, transaction.currency) < transaction.amount_cents
+
+
+def _audit_duplicate(attempt, transaction, existing_payment_entry, payment_request=None):
 	"""A second genuine Success for a Payment Request that already has a submitted Payment
 	Entry: the customer was really charged twice, so this is a refund owed, not a no-op
 	(rules/audit-trail.md, rules/payments.md rule 11). The sibling transaction id can be `None`
 	— the existing Payment Entry may have come from the Phase 10 poller or a manual action with
-	no Paymob Transaction row of its own.
+	no Paymob Transaction row of its own. With no Payment Entry at all (`payment_request` given), the
+	document itself owes less than was paid.
 	"""
 	attempt.needs_human_attention = 1
 	attempt.save(ignore_permissions=True)
@@ -105,7 +128,18 @@ def _audit_duplicate(attempt, transaction, existing_payment_entry):
 		},
 		"paymob_transaction_id",
 	)
-	if sibling_transaction_id:
+	if not existing_payment_entry:
+		description = _(
+			"Paymob confirmed a {0} {1} payment (transaction {2}), but {3} {4} owes less than that or is "
+			"already invoiced in full. Nothing was posted. A refund is owed to the customer."
+		).format(
+			transaction.currency,
+			transaction.amount_cents,
+			transaction.paymob_transaction_id,
+			_(payment_request.reference_doctype),
+			payment_request.reference_name,
+		)
+	elif sibling_transaction_id:
 		description = _(
 			"Paymob confirmed another {0} {1} payment (transaction {2}) for this Payment Request, "
 			"which already has a submitted Payment Entry {3} for transaction {4}. A refund is owed "

@@ -38,6 +38,14 @@ def reconcile_pending_attempts():
 			frappe.logger("paymob").info(
 				f"reconciliation failed payment_request={row.payment_request or 'unknown'} attempt={row.name}"
 			)
+		except Exception:
+			# Without the frames' variables: they hold the customer's data from Paymob's answer.
+			frappe.log_error(
+				"Paymob reconciliation failed",
+				frappe.get_traceback(),
+				reference_doctype="Paymob Payment Attempt",
+				reference_name=row.name,
+			)
 
 	_sweep_unprocessed_refunds(cutoff)
 
@@ -142,7 +150,14 @@ def _hand_off(attempt, obj):
 		# handled this is a no-op.
 		doc = frappe.get_doc("Paymob Transaction", transactions.key_for(obj, kind))
 	previous_state = attempt.state
-	processor.process_transaction(doc.name)
+	# A posting that fails takes back only itself: `last_polled_at` and the attempts before it stay.
+	# Set here because `transactions.store` commits, which ends every earlier savepoint.
+	frappe.db.savepoint("paymob_process")
+	try:
+		processor.process_transaction(doc.name)
+	except Exception:
+		frappe.db.rollback(save_point="paymob_process")
+		raise
 	_log_recovery(attempt, doc, previous_state)
 
 

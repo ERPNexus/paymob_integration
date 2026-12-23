@@ -5,6 +5,7 @@
 from unittest.mock import Mock, patch
 
 import frappe
+from erpnext.accounts.doctype.payment_entry.payment_entry import get_payment_entry
 from erpnext.accounts.doctype.payment_request.payment_request import PaymentRequest
 
 from paymob_integration import api
@@ -138,6 +139,58 @@ class TestPostPayment(NoCommitIntegrationTestCase):
 		self.assertEqual(entries[0].needs_action, 1)
 		self.assertIn(first_payment_entry, entries[0].description)
 		self.assertIn("900002", entries[0].description)
+
+	def test_a_payment_on_an_invoice_settled_in_cash_is_a_refund_owed(self):
+		"""1,020 owed. Cash nobody linked to the request (all of it, or 500) came first; the card's
+		1,020 then has nothing, or too little, to settle. Nothing is posted and a person is told.
+		"""
+		for cash, txn_id in ((1020, "900007"), (500, "900008")):
+			with self.subTest(cash=cash):
+				payment_request, invoice = given_submitted_payment_request("1020")
+				attempt = api._create_attempt(payment_request, _credentials())
+				self.addCleanup(self._cleanup_fixture, attempt.name, payment_request.name, invoice.name)
+				entry = get_payment_entry(
+					"Sales Invoice", invoice.name, party_amount=cash, bank_account=_clearing_account()
+				)
+				entry.update({"reference_no": "cash", "reference_date": frappe.utils.nowdate()})
+				entry.insert(ignore_permissions=True).submit()
+				for row in entry.references:  # ERPNext links it when the amounts are equal
+					row.db_set("payment_request", None)
+				self.addCleanup(entry.cancel)
+				before = frappe.db.count("Payment Entry")
+				txn = self._given_transaction(txn_id, attempt.name, payment_request.name, amount_cents=102000)
+
+				self.assertIsNone(ledger.post_payment(attempt, txn))
+
+				self.assertEqual(frappe.db.count("Payment Entry"), before)
+				self.assertEqual(
+					frappe.db.get_value("Sales Invoice", invoice.name, "outstanding_amount"), 1020 - cash
+				)
+				attempt.reload()
+				self.assertEqual(attempt.needs_human_attention, 1)
+				entries = frappe.get_all(
+					"Paymob Audit Entry",
+					filters={"paymob_transaction_id": txn_id},
+					fields=["event", "needs_action", "description", "received_amount_cents"],
+				)
+				self.assertEqual(len(entries), 1)
+				self.assertEqual(entries[0].event, "Duplicate Payment")
+				self.assertEqual(entries[0].needs_action, 1)
+				self.assertEqual(entries[0].received_amount_cents, 102000)
+				self.assertIn(invoice.name, entries[0].description)
+
+	def test_a_fully_invoiced_order_owes_nothing_on_its_own_link(self):
+		order = frappe._dict(
+			rounded_total=0, grand_total=1020, advance_paid=0, per_billed=100, party_account_currency="EGP"
+		)
+		request = frappe._dict(reference_doctype="Sales Order", reference_name="SO-1")
+		txn = frappe._dict(amount_cents=102000, currency="EGP")
+		with patch("frappe.get_doc", return_value=order):
+			self.assertTrue(ledger._owes_less(request, txn))
+			order.per_billed = 50
+			self.assertFalse(ledger._owes_less(request, txn))
+			order.advance_paid = 500
+			self.assertTrue(ledger._owes_less(request, txn))
 
 	def test_duplicate_lookup_locks_the_payment_request_not_just_the_attempt(self):
 		"""A retry is a new attempt with its own row lock (rules/payments.md) — the duplicate

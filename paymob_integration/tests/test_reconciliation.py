@@ -6,6 +6,7 @@ fake below dispatches by URL to keep the two concerns distinguishable in asserti
 from unittest.mock import Mock, patch
 
 import frappe
+from erpnext.accounts.doctype.payment_request.payment_request import PaymentRequest
 
 from paymob_integration import tasks
 from paymob_integration.paymob import amounts, auth, client, inquiry
@@ -338,6 +339,43 @@ class TestReconciliation(NoCommitIntegrationTestCase):
 		self.assertEqual(frappe.db.count("Paymob Transaction", {"paymob_transaction_id": "990103"}), 1)
 		self.assertEqual(frappe.db.count("Paymob Audit Entry", {"attempt": attempt.name}), 0)
 		self.assertIsNotNone(attempt.last_polled_at)
+
+	def test_one_payment_that_cannot_be_posted_does_not_stop_the_rest(self):
+		bad, bad_request, _inv1 = self._given_attempt()
+		good, _good_request, good_invoice = self._given_attempt()
+		before_pe = payment_entry_count()
+		self._patched_client([_transaction_obj("990104"), _transaction_obj("990105")])
+		self.addCleanup(_forget_transaction, "990104")
+		self.addCleanup(_forget_transaction, "990105")
+		create_payment_entry = PaymentRequest.create_payment_entry
+
+		def _fails_after_writing(self, submit=True):
+			entry = create_payment_entry(self, submit=submit)
+			if self.name == bad_request.name:
+				frappe.throw("cannot be posted")
+			return entry
+
+		with (
+			patch.object(PaymentRequest, "create_payment_entry", _fails_after_writing),
+			patch("paymob_integration.tasks._sweep_unprocessed_refunds") as sweep,
+			patch("frappe.log_error") as log_error,
+		):
+			tasks.reconcile_pending_attempts()
+
+		bad.reload()
+		good.reload()
+		good_invoice.reload()
+		self.assertEqual(bad.state, "Pending")
+		self.assertIsNotNone(bad.last_polled_at)  # the next run does not start with it again
+		self.assertEqual(frappe.db.get_value("Paymob Transaction", "990104:Success", "processed"), 0)
+		self.assertEqual(good.state, "Paid")
+		self.assertEqual(good_invoice.outstanding_amount, 0)
+		self.assertEqual(payment_entry_count(), before_pe + 1)  # the bad one left nothing behind
+		sweep.assert_called_once()
+		errors = [c for c in log_error.call_args_list if c.kwargs.get("reference_name") == bad.name]
+		self.assertEqual(len(errors), 1)
+		self.assertIn("cannot be posted", errors[0].args[1])
+		self.assertNotIn("is_refunded", errors[0].args[1])  # never the payload's own values
 
 	# -- missing credentials -----------------------------------------------------------------
 
